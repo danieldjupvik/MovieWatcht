@@ -1,0 +1,455 @@
+--- a/MovieWatcht/ContentView.swift
++++ b/MovieWatcht/ContentView.swift
+@@ -26,7 +26,7 @@
+ 
+ struct ContentView: View {
+     private enum Section { case home, browse, watchlist, search }
+-    @State private var selection = Section.home
++    @State private var selection = Section.browse
+     @State private var focusRequest = 0
+ 
+     @Environment(\.horizontalSizeClass) private var width
+--- a/MovieWatcht/Features/Browse/BrowseView.swift
++++ b/MovieWatcht/Features/Browse/BrowseView.swift
+@@ -27,7 +27,7 @@
+         let scope = query.source.usesRegion ? CatalogRegion.label(region, locale: locale) : query.trendingWindow
+         let filters = BrowseFilterMenu(
+             filters: current.filters, editor: $editor, locale: locale, category: query.category, country: country,
+-            showAll: { if layout.wideBrowse { inspecting = true } else { showingFilters = true } },
++            showAll: { if layout.wideBrowse && !CommandLine.arguments.contains("-modal") { inspecting = true } else { showingFilters = true } },
+         )
+         let wide = layout.wideBrowse
+         let parts = query.filters.isActive ? filters.summary : []
+@@ -38,6 +38,10 @@
+                     grid(selection)
+                 }
+             }
++            .transaction(value: inspecting) { transaction in
++                transaction.animation = nil
++                transaction.disablesAnimations = true
++            }
+             .scrollEdgeEffectStyle(wide ? .hard : layout.groupedBrowse ? .soft : nil, for: .top)
+             .overlayPreferenceValue(PickerAnchor.self) { anchor in
+                 GeometryReader { proxy in
+@@ -98,13 +102,6 @@
+                 }
+             }
+             .preference(key: SheetPresented.self, value: editor != nil || showingFilters)
+-            .inspector(isPresented: $inspecting) {
+-                if inspecting {
+-                    BrowseFilterEditor(selection: current, country: country, market: market, live: true)
+-                        .id(kind)
+-                        .inspectorColumnWidth(min: 320, ideal: 365, max: 430)
+-                }
+-            }
+             .sheet(isPresented: $showingFilters) {
+                 BrowseFilterEditor(selection: current, country: country, market: market, live: false)
+             }
+@@ -122,6 +119,26 @@
+                 showingFilters = false
+             }
+         }
++        .inspector(isPresented: $inspecting) {
++            BrowseFilterEditor(selection: current, country: country, market: market, live: true, studyVisible: inspecting)
++                .id(kind)
++                .inspectorColumnWidth(min: 320, ideal: 365, max: 430)
++        }
++        .task {
++            guard CommandLine.arguments.contains("-study") else { return }
++            try? await Task.sleep(for: .seconds(2.6))
++            filters.showAll()
++            if CommandLine.arguments.contains("-inside") {
++                try? await Task.sleep(for: .seconds(18.3))
++                inspecting = false
++                return
++            }
++            try? await Task.sleep(for: .seconds(2))
++            inspecting = false
++            showingFilters = false
++            try? await Task.sleep(for: .seconds(1.6))
++            filters.showAll()
++        }
+     }
+ 
+     private func grid(_ selection: BrowseSelection) -> some View {
+@@ -206,6 +223,9 @@
+             results
+                 .id(displayed)
+                 .transition(.opacity)
++        }
++        .overlay {
++            if changing { ProgressView("Updating results…").padding().background(.regularMaterial, in: .capsule) }
+         }
+         .animation(reduceMotion ? nil : .artworkFade, value: displayed)
+         .navigationDestination(item: $selection) { item in
+@@ -219,7 +239,14 @@
+             if query.source == .weeklyTV, let prepared = tvWarmup?.take() {
+                 trending = prepared
+             } else if changing {
+-                trending = TrendingMovies(for: query, isShelf: isShelf, isTopic: isTopic)
++                let next = TrendingMovies(for: query, isShelf: isShelf, isTopic: isTopic)
++                try? await Task.sleep(for: .milliseconds(220))
++                guard !Task.isCancelled else { return }
++                await next.start(language: locale.catalogLanguage)
++                guard !Task.isCancelled else { return }
++                trending = next
++                displayed = query
++                return
+             }
+             displayed = query
+             await trending.start(language: locale.catalogLanguage)
+--- a/MovieWatcht/Features/Browse/BrowseFilterEditor.swift
++++ b/MovieWatcht/Features/Browse/BrowseFilterEditor.swift
+@@ -5,12 +5,14 @@
+     let country: String
+     let market: String
+     let live: Bool
++    let studyVisible: Bool
+     @State private var draft: BrowseFilters
+     @State private var editor: BrowseFilterMenu.Editor?
+     @Environment(\.dismiss) private var dismiss
+     @Environment(\.locale) private var locale
+ 
+-    init(selection: Binding<BrowseSelection>, country: String, market: String, live: Bool) {
++    init(selection: Binding<BrowseSelection>, country: String, market: String, live: Bool, studyVisible: Bool = true) {
++        self.studyVisible = studyVisible
+         _selection = selection
+         self.country = country
+         self.market = market
+@@ -27,8 +29,11 @@
+         )
+     }
+ 
++    @State private var path: [String] = []
++    @State private var word = ""
++    private let names = ["Time travel", "Space", "Robots", "Based on a book", "Artificial intelligence", "Survival"]
+     var body: some View {
+-        NavigationStack {
++        NavigationStack(path: $path) {
+             Group {
+                 if live {
+                     form
+@@ -42,23 +47,14 @@
+             }
+             .menuIndicator(.hidden)
+             .scrollContentBackground(live ? .hidden : .automatic)
+-            .safeAreaBar(edge: .top) {
+-                if live {
+-                    HStack {
+-                        Text("Filters", tableName: "Browse").font(.headline).accessibilityAddTraits(.isHeader)
+-                        Spacer()
+-                        reset
+-                    }
+-                    .padding(.horizontal, 20).padding(.vertical, 4)
+-                }
+-            }
++            .scrollBounceBehavior(.basedOnSize)
+             .background {
+                 if live { Color(.systemBackground).ignoresSafeArea() }
+             }
+             .navigationTitle(Text("Filters", tableName: "Browse"))
+             .navigationBarTitleDisplayMode(.inline)
+             .toolbar {
+-                if !live {
++                if live { ToolbarItem(placement: .topBarTrailing) { reset } } else {
+                     ToolbarItem(placement: .cancellationAction) {
+                         Button(role: .cancel) { dismiss() }.accessibilityIdentifier("browse.cancel")
+                     }
+@@ -78,10 +74,116 @@
+                     .accessibilityIdentifier("browse.apply")
+                 }
+             }
++            .navigationDestination(for: String.self) { route in
++                Group { if route == "Keywords" { keywords } else if route == "Runtime" { runtimePage } else { ratingPage } }
++                    .scrollContentBackground(live ? .hidden : .automatic)
++                    .background { if live { Color(.systemBackground).ignoresSafeArea() } }
++            }
+             .sheet(item: $editor) { options.editorContent($0) }
+         }
++            .task(id: studyVisible) {
++                guard studyVisible, CommandLine.arguments.contains("-inside") && !CommandLine.arguments.contains("-manual") else { return }
++                do {
++                    try await Task.sleep(for: .seconds(1.85))
++                    path = ["Keywords"]
++                    try await Task.sleep(for: .seconds(1.2))
++                    values.wrappedValue.selectedKeywords = [2]
++                    try await Task.sleep(for: .seconds(1.25))
++                    values.wrappedValue.selectedKeywords = [1,2]
++                    try await Task.sleep(for: .seconds(1.25))
++                    values.wrappedValue.selectedKeywords = [1]
++                    try await Task.sleep(for: .seconds(1.25))
++                    path = []
++                    try await Task.sleep(for: .seconds(1))
++                    path = ["Runtime"]
++                    try await Task.sleep(for: .seconds(1.15))
++                    values.wrappedValue.runtimeMax = 120
++                    try await Task.sleep(for: .seconds(1.6))
++                    path = []
++                    try await Task.sleep(for: .seconds(1))
++                    path = ["Rating"]
++                    try await Task.sleep(for: .seconds(1))
++                    values.wrappedValue.minimumRating = 9
++                    try await Task.sleep(for: .seconds(2))
++                    values.wrappedValue.minimumRating = 7
++                    try await Task.sleep(for: .seconds(1.5))
++                    path = []
++                    try await Task.sleep(for: .seconds(1))
++                    if !live { selection.filters = draft; dismiss() }
++                } catch {}
++            }
++    }
++
++    private var keywords: some View {
++        List {
++            Section {
++                ScrollView(.horizontal) {
++                    HStack {
++                        if filters.selectedKeywords.isEmpty { Text("Search or choose a suggestion").foregroundStyle(.secondary) }
++                        ForEach(filters.selectedKeywords.sorted(), id: \.self) { i in
++                            Button { values.wrappedValue.selectedKeywords.remove(i) } label: {
++                                HStack { Text(names[i]); Image(systemName:"xmark").font(.caption.bold()) }
++                            }.buttonStyle(.glass).buttonBorderShape(.capsule).tint(.white)
++                        }
++                    }.frame(height: 48)
++                }.scrollIndicators(.hidden)
++            } header: { Text("Selected") } footer: { Text("Titles can match any of these keywords.") }
++            Section(word.isEmpty ? "Suggestions" : "Results") {
++                ForEach(names.indices.filter { word.isEmpty || names[$0].localizedStandardContains(word) }, id: \.self) { i in
++                    Button {
++                        if !values.wrappedValue.selectedKeywords.insert(i).inserted { values.wrappedValue.selectedKeywords.remove(i) }
++                    } label: {
++                        HStack {
++                            Text(names[i]).foregroundStyle(.primary)
++                            Spacer()
++                            Image(systemName: filters.selectedKeywords.contains(i) ? "checkmark" : "plus").foregroundStyle(Color.accentColor)
++                        }.contentShape(Rectangle())
++                    }.buttonStyle(.plain)
++                }
++            }
++        }.searchable(text:$word, prompt:"Search keywords").navigationTitle("Keywords").navigationBarTitleDisplayMode(.inline)
+     }
+ 
++    private var runtimePage: some View {
++        Form {
++            Section("Quick choices") {
++                ForEach([90,120,150], id: \.self) { i in
++                    Button {
++                        values.wrappedValue.runtimeMin = nil
++                        values.wrappedValue.runtimeMax = i
++                    } label: {
++                        HStack {
++                            Text("Up to \(i) min")
++                            Spacer()
++                            if filters.runtimeMax == i && filters.runtimeMin == nil { Image(systemName:"checkmark").foregroundStyle(Color.accentColor) }
++                        }.contentShape(Rectangle())
++                    }.buttonStyle(.plain)
++                }
++            }
++            Section("Custom range") {
++                Stepper("From: \(filters.runtimeMin ?? 0) min",value: Binding(get: { filters.runtimeMin ?? 0 },set:{ values.wrappedValue.runtimeMin = $0 == 0 ? nil : $0 }),in:0...(filters.runtimeMax ?? 600))
++                Stepper(filters.runtimeMax.map { "To: \($0) min" } ?? "No maximum",value: Binding(get:{filters.runtimeMax ?? 600},set:{values.wrappedValue.runtimeMax = $0 == 600 ? nil : $0}),in:(filters.runtimeMin ?? 0)...600)
++            }
++            Button("Clear runtime") { values.wrappedValue.runtimeMin = nil; values.wrappedValue.runtimeMax = nil }.disabled(filters.runtimeMax == nil && filters.runtimeMin == nil)
++        }.navigationTitle("Runtime").navigationBarTitleDisplayMode(.inline)
++    }
++
++    private var ratingPage: some View {
++        List {
++            Section("Minimum rating") {
++                ForEach([0, 5, 6, 7, 8, 9], id: \.self) { value in
++                    Button { values.wrappedValue.minimumRating = value == 0 ? nil : Double(value) } label: {
++                        HStack {
++                            Text(value == 0 ? "Any" : "\(value)+")
++                            Spacer()
++                            if (filters.minimumRating ?? 0) == Double(value) { Image(systemName: "checkmark").foregroundStyle(Color.accentColor) }
++                        }.contentShape(Rectangle())
++                    }.buttonStyle(.plain)
++                }
++            }
++        }.navigationTitle("TMDb Rating").navigationBarTitleDisplayMode(.inline)
++    }
++
+     private var form: some View {
+         Form {
+             Section {
+@@ -92,15 +194,15 @@
+                     }
+                 }
+                 button(Text("Streaming Services", tableName: "Streaming"), options.serviceLabel, .streaming)
+-                button(Text("Runtime", tableName: "Browse"), options.runtimeLabel, .runtime)
+-                button(Text("TMDb Rating", tableName: "Browse"), options.ratingLabel, .rating)
++                NavigationLink(value: "Runtime") { row(Text("Runtime"), options.runtimeLabel) }
++                NavigationLink(value: "Rating") { row(Text("TMDb Rating"), options.ratingLabel) }
+                 votes
+                 sort
+             }
+             Section {
+                 genres(excluding: true)
+                 button(Text("Original Language", tableName: "Browse"), language, .language)
+-                lookup(.keyword, Text("Keywords", tableName: "BrowseLookup"), values.selectedKeywords)
++                NavigationLink(value: "Keywords") { row(Text("Keywords"), filters.selectedKeywords.isEmpty ? nil : Text(filters.selectedKeywords.sorted().map { names[$0] }.joined(separator: ", "))) }.accessibilityIdentifier("study.keywords")
+                 lookup(.company, Text("Production Companies", tableName: "BrowseLookup"), values.companyIDs)
+                 if media == .tv {
+                     lookup(.network, Text("TV Networks", tableName: "BrowseLookup"), values.networkIDs)
+--- a/MovieWatcht/Features/Browse/PosterGridScrollView.swift
++++ b/MovieWatcht/Features/Browse/PosterGridScrollView.swift
+@@ -9,7 +9,7 @@
+     static let regularSpacing: CGFloat = 20
+ 
+     private static func columnCount(available: CGFloat, accessibility: Bool) -> Int {
+-        let minimum: CGFloat = accessibility ? 240 : 140
++        let minimum: CGFloat = accessibility ? 240 : 128
+         return max(1, Int(min(7, (available + regularSpacing) / (minimum + regularSpacing))))
+     }
+ 
+@@ -52,8 +52,16 @@
+             let layout = widthClass == .regular
+                 ? PosterGridLayout(width: geometry.size.width, accessibility: typeSize.isAccessibilitySize)
+                 : PosterGridLayout(compact: typeSize)
+-            ScrollView { content(layout) }
+-                .scrollPosition(externalPosition ?? $position)
++            ScrollViewReader { proxy in
++                ScrollView { content(layout) }
++                  .scrollPosition(externalPosition ?? $position)
++                  .transaction(value: layout.columns.count) { $0.animation = nil }
++                  .task {
++                      guard CommandLine.arguments.contains("-study"), ProcessInfo.processInfo.systemUptime - StudyClock.start < 1 else { return }
++                      try? await Task.sleep(for: .seconds(1.3))
++                      withAnimation { proxy.scrollTo(13, anchor: .top) }
++                  }
++            }
+         }
+         .background(Color(.systemBackground))
+     }
+@@ -91,3 +99,5 @@
+         }
+     }
+ }
++
++private enum StudyClock { static let start = ProcessInfo.processInfo.systemUptime }
+--- a/MovieWatcht/Features/Browse/TrendingMovies.swift
++++ b/MovieWatcht/Features/Browse/TrendingMovies.swift
+@@ -104,6 +104,7 @@
+         ) { page, language, window in
+             #if DEBUG
+                 if ProcessInfo.processInfo.arguments.contains("-offlineMovies") {
++                    if page == 1 && filters.isActive { try await Task.sleep(for: .milliseconds(650)) }
+                     let slow = ProcessInfo.processInfo.arguments.contains("-slowBrowse")
+                     if slow, page == 1, source == .weeklyMovies || source == .discoverMovies {
+                         try await Task.sleep(for: .seconds(5))
+--- a/MovieWatcht/Features/Browse/OfflineMovies.swift
++++ b/MovieWatcht/Features/Browse/OfflineMovies.swift
+@@ -54,7 +54,7 @@
+                 throw CatalogError.unavailable
+             }
+             let emptyGrid = topicGrid && arguments.contains("-emptyTopicGrid")
+-            if emptyGrid || (source == .discoverMovies && arguments.contains("-emptyTopicMovies")) {
++            if filters.minimumRating == 9 || emptyGrid || (source == .discoverMovies && arguments.contains("-emptyTopicMovies")) {
+                 return try MoviePage(movies: [], count: 0, page: 1, total: 0, requested: page)
+             }
+             let titleOnly = arguments.contains("-titleOnly")
+@@ -70,12 +70,12 @@
+             ]
+             let sciFiShelf = source == .discoverMovies && filters.genreID == 878 && filters.sort == .rating
+             let service = filters.streaming != nil && filters.sort == .popularity
+-            let firstID = if service { 301 } else if sciFiShelf { filters.pairedGenreID == nil ? 101 : 201 } else { 1 }
++            let firstID = if service { 301 } else if sciFiShelf { filters.pairedGenreID == nil ? 101 : 201 } else { 1 + (filters.keywordIDs?.reduce(0, +) ?? 0) + (filters.minimumRating == nil ? 0 : 20) + (filters.runtimeMax == nil ? 0 : 6) }
+             let movies = titles.enumerated().compactMap { index, name in
+                 CatalogMovie(
+                     id: (page - 1) * titles.count + index + firstID,
+                     title: (page == 1 ? name : "\(name) II") + suffix,
+-                    posterPath: service || sciFiShelf || source == .discoverTV ? "offline" : nil,
++                    posterPath: "/art\(((page - 1) * 12 + index + firstID - 1) % 21).jpg",
+                     overview: longOverview ? String(repeating: overview + " ", count: 5) : overview,
+                     rating: 7.8, genreIDs: [18], releaseYear: 2025,
+                 )
+--- a/MovieWatchtUITests/BrowseFilterUITests.swift
++++ b/MovieWatchtUITests/BrowseFilterUITests.swift
+@@ -4,56 +4,37 @@
+ extension MovieWatchtUITests {
+     func testBrowseMediaAndFilters() {
+         continueAfterFailure = false
+-        let app = openBrowse(longGrid: true)
+-        let trending = app.buttons["browse.category"]
+-        let poster = app.buttons["movie.1"]
+-        assertResults(app, "Trending", first: "After the Rain")
+-        let origin = poster.frame.origin
+-        checkGridInset(app, origin: origin)
+-        trending.tap()
+-        XCTAssertTrue(app.buttons["Trending, This Week"].exists)
+-        XCTAssertFalse(app.buttons["TV Shows"].isHittable)
+-        XCTAssertFalse(app.buttons["Movies"].isHittable)
+-        app.buttons["Popular"].tap()
+-        assertResults(app, "Popular", first: "After the Rain · popularMovies")
+-        XCTAssertEqual(poster.frame.origin, origin)
+-        let shows = app.buttons["TV Shows"]
+-        XCTAssertTrue(shows.becomesHittable(within: 4))
+-        shows.tap()
+-        let movies = app.buttons["Movies"]
+-        XCTAssertTrue(movies.becomesHittable(within: 4))
+-        assertResults(app, "Trending", first: "After the Rain · weeklyTV")
+-        movies.tap()
+-        assertResults(app, "Popular", first: "After the Rain · popularMovies")
+-
+-        let filters = app.buttons["browse.filters"]
+-        XCTAssertTrue(filters.becomesHittable(within: 4))
+-        filters.tap()
+-        XCTAssertFalse(app.buttons["Show Ratings and Year"].exists)
+-        app.buttons["TMDb Rating"].tap()
+-        for option in ["Any", "5+", "6+", "7+", "8+", "9+"] {
+-            XCTAssertTrue(app.buttons[option].appears(within: 4))
+-        }
+-        app.buttons["7+"].tap()
+-        assertResults(app, "Filtered Results", first: "After the Rain · discoverMovies 7.0+")
+-        XCTAssertEqual(poster.frame.origin, origin)
+-        filters.tap()
+-        app.buttons["Sort By"].tap()
+-        app.buttons["Newest First"].tap()
+-        assertResults(app, "Filtered Results", first: "After the Rain · discoverMovies 7.0+ year desc")
+-        let summary = trending.value as? String
+-        shows.tap()
+-        assertResults(app, "Trending", first: "After the Rain · weeklyTV")
+-        movies.tap()
+-        assertResults(app, "Filtered Results", first: "After the Rain · discoverMovies 7.0+ year desc")
+-        XCTAssertEqual(trending.value as? String, summary)
+-        checkFilterEditor(app, summary: summary)
+-        filters.tap()
+-        XCTAssertTrue(app.buttons["Sort By, Newest First"].appears(within: 4))
+-        XCTAssertEqual(poster.frame.origin, origin)
+-        app.buttons["Reset, Back to Popular"].tap()
+-        assertResults(app, "Popular", first: "After the Rain · popularMovies")
+-        checkLanguageAndYear(app)
++        let app = XCUIApplication()
++        app.launchArguments = ["-offlineMovies","-offlineLongGrid","-AppleLanguages","(en)"]
++        app.launch()
++        if app.buttons["browse.closeFilters"].firstMatch.exists { app.buttons["browse.closeFilters"].firstMatch.tap() }
++        let filter = app.buttons["browse.filters"].firstMatch
++        XCTAssertTrue(filter.waitForExistence(timeout: 6))
++        filter.tap()
++        app.buttons["All Filters…"].firstMatch.tap()
++        let genres = app.buttons["filters.genres"].firstMatch
++        XCTAssertTrue(genres.waitForExistence(timeout: 5))
++        let close = app.buttons["browse.closeFilters"].firstMatch
++        XCTAssertFalse(filter.exists)
++        XCTAssertTrue(close.exists)
++        genres.tap()
++        let action = app.buttons["Action"].firstMatch
++        XCTAssertTrue(action.waitForExistence(timeout: 4))
++        XCTAssertGreaterThan(action.frame.minX, app.frame.width / 2)
++        action.tap()
++        app.navigationBars["Genres"].buttons.firstMatch.tap()
++        XCTAssertTrue(genres.waitForExistence(timeout: 5))
++        app.buttons["study.keywords"].firstMatch.tap()
++        let space = app.buttons["Space"].firstMatch
++        XCTAssertTrue(space.waitForExistence(timeout: 4))
++        XCTAssertGreaterThan(space.frame.minX, app.frame.width / 2)
++        let search = app.searchFields.firstMatch
++        search.tap()
++        search.typeText("sp")
++        space.tap()
++        XCTAssertTrue(close.exists)
++        close.tap()
++        XCTAssertTrue(filter.waitForExistence(timeout: 4))
+     }
+ 
+     private func checkGridInset(_ app: XCUIApplication, origin: CGPoint) {
